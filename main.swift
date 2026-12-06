@@ -232,6 +232,7 @@ struct AppSettings: Codable {
     var scanlinesEnabled = true
     var scanlineStrength = 1.0
     var chromaticEnabled = true
+    var chromaticAmount = 0.35
     var tintEnabled = true
     var tintStrength = 1.0
     var tintFadeSeconds = 1.0
@@ -271,6 +272,7 @@ struct AppSettings: Codable {
         scanlinesEnabled = c.value(.scanlinesEnabled, d.scanlinesEnabled)
         scanlineStrength = c.value(.scanlineStrength, d.scanlineStrength)
         chromaticEnabled = c.value(.chromaticEnabled, d.chromaticEnabled)
+        chromaticAmount = c.value(.chromaticAmount, d.chromaticAmount)
         tintEnabled = c.value(.tintEnabled, d.tintEnabled)
         tintStrength = c.value(.tintStrength, d.tintStrength)
         tintFadeSeconds = c.value(.tintFadeSeconds, d.tintFadeSeconds)
@@ -777,13 +779,14 @@ struct ImageBackground: View {
     private let scanStrength: Double
     private let chromatic: Bool
 
-    private let aberration: CGFloat = 2.5
+    private let aberration: CGFloat
     private let lineSpacing: CGFloat = 4
     private let scrollSpeed: CGFloat = 25
     private let bandSpeed: CGFloat = 140
     private let bandHeight: CGFloat = 160
 
-    init(path: String, dim: Double, scanlines: Bool, scanStrength: Double, chromatic: Bool) {
+    init(path: String, dim: Double, scanlines: Bool, scanStrength: Double, chromatic: Bool, chromaticAmount: Double = 0.35) {
+        self.aberration = CGFloat(chromaticAmount) * 4
         self.nsImage = ImageCache.shared.image(path, maxPixel: 2880)
         self.dim = dim
         self.scanlines = scanlines
@@ -799,9 +802,9 @@ struct ImageBackground: View {
                 if let img = nsImage {
                     if chromatic {
                         ZStack {
-                            channel(img, geo, .red).offset(x: -aberration)
-                            channel(img, geo, .green)
-                            channel(img, geo, .blue).offset(x: aberration)
+                            channel(img, geo, Color(red: 1, green: 0, blue: 0)).offset(x: -aberration)
+                            channel(img, geo, Color(red: 0, green: 1, blue: 0))
+                            channel(img, geo, Color(red: 0, green: 0, blue: 1)).offset(x: aberration)
                         }
                         .compositingGroup()
                         .frame(width: geo.size.width, height: geo.size.height)
@@ -1570,7 +1573,8 @@ struct ContentView: View {
                     dim: s.wallpaperDim,
                     scanlines: s.scanlinesEnabled,
                     scanStrength: s.scanlineStrength,
-                    chromatic: s.chromaticEnabled
+                    chromatic: s.chromaticEnabled,
+                    chromaticAmount: s.chromaticAmount
                 )
                 .ignoresSafeArea()
 
@@ -2291,6 +2295,12 @@ struct AppearanceTab: View {
                     SettingRow("Chromatic aberration", subtitle: "RGB split on the wallpaper") {
                         Toggle("", isOn: $store.settings.chromaticEnabled).labelsHidden().toggleStyle(.switch)
                     }
+                    SettingRow("Aberration amount", subtitle: "Left = subtle, right = strong") {
+                        Slider(value: $store.settings.chromaticAmount, in: 0.05...1.0)
+                            .tint(Aero.accent).frame(width: 200)
+                    }
+                    .disabled(!store.settings.chromaticEnabled)
+                    .opacity(store.settings.chromaticEnabled ? 1 : 0.45)
                 }
 
                 AeroCard("Wallpaper tint") {
