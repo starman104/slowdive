@@ -36,12 +36,39 @@ let switchGamesDir = sourceRoot.appendingPathComponent("Switch/Games")
 let saveRoot = sourceRoot.appendingPathComponent("Switch/Save")
 let configFileURL = sourceRoot.appendingPathComponent("Gamecube/launcher-config.json")
 
-/// Relative paths are relative to Source/. Absolute and ~ paths are used as they are.
+/// A file that ships inside the app itself (Contents/Resources), e.g. "image/wallpaper.png".
+func bundledPath(_ relative: String) -> String {
+    (Bundle.main.resourceURL ?? Bundle.main.bundleURL).appendingPathComponent(relative).path
+}
+
+/// "app:image/wallpaper.png" = a file inside the app. Other relative paths are relative to Source/.
+/// Absolute and ~ paths are used as they are.
 func resolvePath(_ p: String) -> String {
     if p.isEmpty { return "" }
+    if p.hasPrefix("app:") {
+        let inApp = bundledPath(String(p.dropFirst(4)))
+        // Settings saved while the default was a .jpg still work now that it is a .png
+        if !FileManager.default.fileExists(atPath: inApp), inApp.hasSuffix("wallpaper.jpg") {
+            return String(inApp.dropLast(3)) + "png"
+        }
+        return inApp
+    }
     if p.hasPrefix("/") { return p }
     if p.hasPrefix("~") { return (p as NSString).expandingTildeInPath }
-    return sourceRoot.appendingPathComponent(p).path
+    let full = sourceRoot.appendingPathComponent(p).path
+    // Older settings pointed the default wallpaper and sounds at Source/<name>/<name>-src/.
+    // Those files now live inside the app, so use the built-in copy when the old file is gone.
+    if p.contains("-src/"), !FileManager.default.fileExists(atPath: full) {
+        let name = (p as NSString).lastPathComponent
+        let inApp: String?
+        switch name {
+        case "wallpaper.jpg", "wallpaper.png": inApp = "image/wallpaper.png"
+        case "enter.wav", "select.wav", "mainmenu.flac": inApp = "music/" + name
+        default: inApp = nil
+        }
+        if let rel = inApp, FileManager.default.fileExists(atPath: bundledPath(rel)) { return bundledPath(rel) }
+    }
+    return full
 }
 
 /// Files inside Source/ are stored relative (so they survive moving the drive).
@@ -182,6 +209,7 @@ struct TileConfig: Codable, Identifiable, Equatable {
     var folder = ""              // tiles with the same folder name are grouped into one folder tile
     var folderCover = false      // use this tile's image as the folder's cover
     var wallpaperPath = ""       // this tile's own wallpaper (empty = the global one)
+    var folderIcon = ""          // set by the launcher on folder tiles: which colored folder icon to show
 
     /// Folder name without stray spaces ("" = not in a folder)
     var folderKey: String { folder.trimmingCharacters(in: .whitespaces) }
@@ -212,6 +240,7 @@ struct TileConfig: Codable, Identifiable, Equatable {
         folder = c.value(.folder, "")
         folderCover = c.value(.folderCover, false)
         wallpaperPath = c.value(.wallpaperPath, "")
+        folderIcon = c.value(.folderIcon, "")
     }
 
     var accentColor: Color { Color(hue: accentHue, saturation: 0.65, brightness: 0.85) }
@@ -238,7 +267,7 @@ struct TileConfig: Codable, Identifiable, Equatable {
 
 struct AppSettings: Codable {
     // Appearance
-    var wallpaperPath = "Gamecube/Gamecube-src/wallpaper.jpg"
+    var wallpaperPath = "app:image/wallpaper.png"
     var wallpaperDim = 0.35
     var wallpaperFadeSeconds = 0.8
     var folderWallpaperOnlyInside = true
@@ -253,6 +282,7 @@ struct AppSettings: Codable {
     var borderHue = 0.58
     var borderStrength = 1.0
     var borderThickness = 7.0
+    var folderIconColors: [String: String] = [:]   // folder name -> icon color name (missing = automatic)
     var folderCovers: [String: String] = [:]   // folder name -> its own cover image (optional)
     var borderRainbow = false
     var rainbowSpeed = 1.0
@@ -263,12 +293,12 @@ struct AppSettings: Codable {
 
     // Audio
     var musicEnabled = true
-    var musicPath = "Gamecube/Gamecube-src/mainmenu.flac"
+    var musicPath = "app:music/mainmenu.flac"
     var musicVolume = 0.55
     var tickEnabled = true                       // plays when you move between tiles
-    var tickPath = "Gamecube/Gamecube-src/select.wav"
+    var tickPath = "app:music/select.wav"
     var launchSoundEnabled = true                // plays when you start a game
-    var launchSoundPath = "Gamecube/Gamecube-src/enter.wav"
+    var launchSoundPath = "app:music/enter.wav"
     var sfxVolume = 1.0
 
     // General
@@ -298,6 +328,7 @@ struct AppSettings: Codable {
         borderStrength = c.value(.borderStrength, d.borderStrength)
         borderThickness = c.value(.borderThickness, d.borderThickness)
         folderCovers = c.value(.folderCovers, d.folderCovers)
+        folderIconColors = c.value(.folderIconColors, d.folderIconColors)
         borderRainbow = c.value(.borderRainbow, d.borderRainbow)
         rainbowSpeed = c.value(.rainbowSpeed, d.rainbowSpeed)
         bubblesEnabled = c.value(.bubblesEnabled, d.bubblesEnabled)
@@ -358,7 +389,8 @@ final class LauncherStore: ObservableObject {
 
     /// What the grid shows. Top level (folder == nil): normal tiles, with every folder collapsed into one
     /// tile at the spot of its first member. Inside a folder: just that folder's tiles, in list order.
-    static func items(in folder: String?, of tiles: [TileConfig], covers: [String: String] = [:]) -> [TileConfig] {
+    static func items(in folder: String?, of tiles: [TileConfig], covers: [String: String] = [:],
+                      iconColors: [String: String] = [:]) -> [TileConfig] {
         if let f = folder { return tiles.filter { $0.folderKey == f } }
         var out: [TileConfig] = []
         var seen = Set<String>()
@@ -377,6 +409,7 @@ final class LauncherStore: ObservableObject {
             let own = covers[key] ?? ""
             ft.imagePath = own.isEmpty ? cover.imagePath : own
             ft.accentHue = cover.accentHue
+            ft.folderIcon = FolderIcons.choose(override: iconColors[key], imagePath: ft.imagePath, accentHue: ft.accentHue)
             ft.wallpaperPath = cover.wallpaperPath.isEmpty
                 ? (members.first(where: { !$0.wallpaperPath.isEmpty })?.wallpaperPath ?? "")
                 : cover.wallpaperPath
@@ -385,7 +418,8 @@ final class LauncherStore: ObservableObject {
         return out
     }
 
-    func items(in folder: String?) -> [TileConfig] { Self.items(in: folder, of: tiles, covers: settings.folderCovers) }
+    func items(in folder: String?) -> [TileConfig] { Self.items(in: folder, of: tiles, covers: settings.folderCovers,
+                                                                        iconColors: settings.folderIconColors) }
 
     /// The wallpaper a folder uses (its cover tile's, else the first member that has one). "" = none.
     func folderWallpaper(_ name: String) -> String {
@@ -599,6 +633,58 @@ enum ColorSampler {
         let result = HSB(h: Double(h), s: Double(s), b: Double(b))
         cache[path] = result
         return result
+    }
+}
+
+// MARK: - Folder icons (pre-rendered PNGs, one per color)
+
+enum FolderIcons {
+    static let names = ["black", "blue", "cyan", "darkblue", "green", "grey",
+                        "orange", "pink", "purple", "red", "white", "yellow"]
+
+    /// Reference colour of each icon (hue, saturation, brightness), used to find the nearest one.
+    private static let refs: [(name: String, h: Double, s: Double, b: Double)] = [
+        ("black", 0.00, 0.00, 0.08), ("grey", 0.00, 0.00, 0.50), ("white", 0.00, 0.00, 0.95),
+        ("red", 0.00, 0.85, 0.85), ("orange", 0.07, 0.90, 0.95), ("yellow", 0.14, 0.85, 0.95),
+        ("green", 0.33, 0.75, 0.70), ("cyan", 0.50, 0.70, 0.90), ("blue", 0.60, 0.80, 0.90),
+        ("darkblue", 0.63, 0.90, 0.45), ("purple", 0.77, 0.70, 0.75), ("pink", 0.92, 0.50, 0.95)
+    ]
+
+    static func label(_ name: String) -> String {
+        name == "darkblue" ? "Dark blue" : name.prefix(1).uppercased() + name.dropFirst()
+    }
+
+    /// The png for a color, or nil when that file isn't there (the caller then draws the plain badge).
+    static func image(_ name: String) -> NSImage? {
+        guard names.contains(name) else { return nil }
+        let path = resolvePath("app:image/folder/\(name).png")
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
+        return ImageCache.shared.image(path, maxPixel: 256)
+    }
+
+    /// Hue/saturation/brightness as a point in a colour cone, so black, grey and white sit on the axis
+    /// and the colours around it: plain distance between points then means "looks similar".
+    private static func cone(_ h: Double, _ s: Double, _ b: Double) -> (Double, Double, Double) {
+        (s * b * cos(2 * Double.pi * h), s * b * sin(2 * Double.pi * h), b)
+    }
+
+    /// Icon colour for a folder: the one picked in settings, else the closest to the cover's average colour.
+    static func choose(override: String?, imagePath: String, accentHue: Double) -> String {
+        if let o = override, names.contains(o) { return o }
+        let avg: ColorSampler.HSB
+        if !imagePath.isEmpty, let a = ColorSampler.average(path: resolvePath(imagePath)) {
+            avg = a
+        } else {
+            avg = ColorSampler.HSB(h: accentHue, s: 0.65, b: 0.85)   // a plain coloured tile
+        }
+        // Averages of artwork come out washed out, so give the saturation a lift before comparing
+        let t = cone(avg.h, min(1, avg.s * 1.4), avg.b)
+        func dist(_ r: (name: String, h: Double, s: Double, b: Double)) -> Double {
+            let c = cone(r.h, r.s, r.b)
+            let dx = c.0 - t.0, dy = c.1 - t.1, dz = c.2 - t.2
+            return dx * dx + dy * dy + dz * dz
+        }
+        return refs.min(by: { dist($0) < dist($1) })?.name ?? "grey"
     }
 }
 
@@ -1377,15 +1463,7 @@ struct ChannelTileView: View, Equatable {
             }
         }
         .overlay(alignment: .topTrailing) {
-            if tile.kind == .folder {
-                Image(systemName: "folder.fill")
-                    .font(.system(size: max(12, tileSize.width * 0.07), weight: .bold))
-                    .foregroundColor(.white)
-                    .padding(max(6, tileSize.width * 0.03))
-                    .background(Circle().fill(Color.black.opacity(0.45)))
-                    .overlay(Circle().stroke(Color.white.opacity(0.7), lineWidth: 1))
-                    .padding(10)
-            }
+            if tile.kind == .folder { FolderBadge(iconName: tile.folderIcon, tileSize: tileSize) }
         }
         .overlay(
             RoundedRectangle(cornerRadius: 18)
@@ -1414,6 +1492,31 @@ struct ChannelTileView: View, Equatable {
         .onTapGesture(count: 1) { onTap() }
         // No .animation modifiers here on purpose. Focus and press changes are animated by
         // InputCoordinator (withAnimation); a per-tile modifier would override the page slide.
+    }
+}
+
+/// Folder marker in the tile's top-right corner: the pre-rendered png of the chosen color, or a plain
+/// symbol badge when that png isn't in the folder.
+struct FolderBadge: View {
+    let iconName: String
+    let tileSize: CGSize
+
+    var body: some View {
+        if let img = FolderIcons.image(iconName) {
+            Image(nsImage: img)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(height: tileSize.height * 0.36)
+                .padding(8)
+        } else {
+            Image(systemName: "folder.fill")
+                .font(.system(size: max(12, tileSize.width * 0.07), weight: .bold))
+                .foregroundColor(.white)
+                .padding(max(6, tileSize.width * 0.03))
+                .background(Circle().fill(Color.black.opacity(0.45)))
+                .overlay(Circle().stroke(Color.white.opacity(0.7), lineWidth: 1))
+                .padding(10)
+        }
     }
 }
 
@@ -2354,6 +2457,17 @@ struct TileEditor: View {
                         }
                         .buttonStyle(AeroButtonStyle())
                     }
+                    SettingRow("Folder icon color", subtitle: "Auto = the closest match to the cover. Applies to the whole folder") {
+                        Picker("", selection: Binding(
+                            get: { store.settings.folderIconColors[tile.folderKey] ?? "" },
+                            set: { store.settings.folderIconColors[tile.folderKey] = $0.isEmpty ? nil : $0 }
+                        )) {
+                            Text("Auto").tag("")
+                            ForEach(FolderIcons.names, id: \.self) { n in Text(FolderIcons.label(n)).tag(n) }
+                        }
+                        .labelsHidden()
+                        .frame(width: 150)
+                    }
                 }
                 SettingRow("Type") {
                     Picker("", selection: $tile.kind) {
@@ -2530,7 +2644,7 @@ struct AppearanceTab: View {
             VStack(spacing: 12) {
                 AeroCard("Wallpaper") {
                     FileRow(title: "Wallpaper image", path: $store.settings.wallpaperPath,
-                            defaultPath: "Gamecube/Gamecube-src/wallpaper.jpg", types: [.image])
+                            defaultPath: "app:image/wallpaper.png", types: [.image])
                     SettingRow("Wallpaper fade",
                                subtitle: store.settings.wallpaperFadeSeconds < 0.05
                                    ? "Off: wallpapers switch instantly"
@@ -2701,7 +2815,7 @@ struct AudioTab: View {
                 AeroCard("Main menu theme") {
                     SoundRow(title: "Menu music", subtitle: "Loops while the launcher is open",
                              enabled: $store.settings.musicEnabled, path: $store.settings.musicPath,
-                             defaultPath: "Gamecube/Gamecube-src/mainmenu.flac")
+                             defaultPath: "app:music/mainmenu.flac")
                     SettingRow("Music volume") {
                         Slider(value: $store.settings.musicVolume, in: 0...1)
                             .tint(Aero.accent).frame(width: 200)
@@ -2711,11 +2825,11 @@ struct AudioTab: View {
                 AeroCard("Sound effects") {
                     SoundRow(title: "Change tile tick", subtitle: "Plays when you move between tiles",
                              enabled: $store.settings.tickEnabled, path: $store.settings.tickPath,
-                             defaultPath: "Gamecube/Gamecube-src/select.wav")
+                             defaultPath: "app:music/select.wav")
                     Divider()
                     SoundRow(title: "Select sound", subtitle: "Plays when you start a game",
                              enabled: $store.settings.launchSoundEnabled, path: $store.settings.launchSoundPath,
-                             defaultPath: "Gamecube/Gamecube-src/enter.wav")
+                             defaultPath: "app:music/enter.wav")
                     Divider()
                     SettingRow("Effects volume") {
                         Slider(value: $store.settings.sfxVolume, in: 0...1)
