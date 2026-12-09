@@ -1,3 +1,7 @@
+
+
+https://github.com/user-attachments/assets/e2336885-442a-4676-b7e7-7c759b1e2b03
+
 # Slowdive
 Game Launcher inspired from Nintendo Wii (Frutiger Aero) for macOS. Supports .app files and web pages with much customization with controller support.
 It is made with swift and all the code required is open source and for anyone to tweak.
@@ -61,6 +65,8 @@ The application will be created in the same folder you extracted, along with a n
 </p>
 
 
+
+https://github.com/user-attachments/assets/900a2d4b-0278-4a47-a05b-4b39c174b4b2
 https://github.com/user-attachments/assets/82bdbe41-a7cf-4a01-bdb5-444c5b565d3b
 
 ### MIT LICENSE 
