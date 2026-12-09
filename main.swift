@@ -132,13 +132,14 @@ extension KeyedDecodingContainer {
 }
 
 enum TileKind: String, Codable, CaseIterable, Identifiable {
-    case app, website, command
+    case app, website, command, folder   // .folder is only used for the folder tiles the launcher builds itself
     var id: String { rawValue }
     var label: String {
         switch self {
         case .app: return "App"
         case .website: return "Website"
         case .command: return "Command"
+        case .folder: return "Folder"
         }
     }
     var icon: String {
@@ -146,6 +147,7 @@ enum TileKind: String, Codable, CaseIterable, Identifiable {
         case .app: return "app.fill"
         case .website: return "globe"
         case .command: return "terminal.fill"
+        case .folder: return "folder.fill"
         }
     }
 }
@@ -177,6 +179,12 @@ struct TileConfig: Codable, Identifiable, Equatable {
     var imagePath = ""           // cover / tile background image (empty = colored tile)
     var accentHue = 0.58         // tile color when there is no image
     var usesSaves = false        // link the Switch save folder before launching
+    var folder = ""              // tiles with the same folder name are grouped into one folder tile
+    var folderCover = false      // use this tile's image as the folder's cover
+    var wallpaperPath = ""       // this tile's own wallpaper (empty = the global one)
+
+    /// Folder name without stray spaces ("" = not in a folder)
+    var folderKey: String { folder.trimmingCharacters(in: .whitespaces) }
 
     init() {}
 
@@ -201,6 +209,9 @@ struct TileConfig: Codable, Identifiable, Equatable {
         imagePath = c.value(.imagePath, "")
         accentHue = c.value(.accentHue, 0.58)
         usesSaves = c.value(.usesSaves, false)
+        folder = c.value(.folder, "")
+        folderCover = c.value(.folderCover, false)
+        wallpaperPath = c.value(.wallpaperPath, "")
     }
 
     var accentColor: Color { Color(hue: accentHue, saturation: 0.65, brightness: 0.85) }
@@ -229,6 +240,8 @@ struct AppSettings: Codable {
     // Appearance
     var wallpaperPath = "Gamecube/Gamecube-src/wallpaper.jpg"
     var wallpaperDim = 0.35
+    var wallpaperFadeSeconds = 0.8
+    var folderWallpaperOnlyInside = true
     var scanlinesEnabled = true
     var scanlineStrength = 1.0
     var chromaticEnabled = true
@@ -239,6 +252,8 @@ struct AppSettings: Codable {
     var borderMode = BorderMode.fixed
     var borderHue = 0.58
     var borderStrength = 1.0
+    var borderThickness = 7.0
+    var folderCovers: [String: String] = [:]   // folder name -> its own cover image (optional)
     var borderRainbow = false
     var rainbowSpeed = 1.0
     var bubblesEnabled = true
@@ -269,6 +284,8 @@ struct AppSettings: Codable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         wallpaperPath = c.value(.wallpaperPath, d.wallpaperPath)
         wallpaperDim = c.value(.wallpaperDim, d.wallpaperDim)
+        wallpaperFadeSeconds = c.value(.wallpaperFadeSeconds, d.wallpaperFadeSeconds)
+        folderWallpaperOnlyInside = c.value(.folderWallpaperOnlyInside, d.folderWallpaperOnlyInside)
         scanlinesEnabled = c.value(.scanlinesEnabled, d.scanlinesEnabled)
         scanlineStrength = c.value(.scanlineStrength, d.scanlineStrength)
         chromaticEnabled = c.value(.chromaticEnabled, d.chromaticEnabled)
@@ -279,6 +296,8 @@ struct AppSettings: Codable {
         borderMode = c.value(.borderMode, d.borderMode)
         borderHue = c.value(.borderHue, d.borderHue)
         borderStrength = c.value(.borderStrength, d.borderStrength)
+        borderThickness = c.value(.borderThickness, d.borderThickness)
+        folderCovers = c.value(.folderCovers, d.folderCovers)
         borderRainbow = c.value(.borderRainbow, d.borderRainbow)
         rainbowSpeed = c.value(.rainbowSpeed, d.rainbowSpeed)
         bubblesEnabled = c.value(.bubblesEnabled, d.bubblesEnabled)
@@ -337,6 +356,42 @@ final class LauncherStore: ObservableObject {
         if !exists { save() }
     }
 
+    /// What the grid shows. Top level (folder == nil): normal tiles, with every folder collapsed into one
+    /// tile at the spot of its first member. Inside a folder: just that folder's tiles, in list order.
+    static func items(in folder: String?, of tiles: [TileConfig], covers: [String: String] = [:]) -> [TileConfig] {
+        if let f = folder { return tiles.filter { $0.folderKey == f } }
+        var out: [TileConfig] = []
+        var seen = Set<String>()
+        for t in tiles {
+            let key = t.folderKey
+            if key.isEmpty { out.append(t); continue }
+            if !seen.insert(key).inserted { continue }
+            let members = tiles.filter { $0.folderKey == key }
+            let cover = members.first(where: { $0.folderCover }) ?? t
+            var ft = TileConfig()
+            ft.id = t.id
+            ft.title = key
+            ft.kind = .folder
+            ft.target = key
+            // Priority: a cover chosen for the folder itself, then the tile marked as cover, then the first tile
+            let own = covers[key] ?? ""
+            ft.imagePath = own.isEmpty ? cover.imagePath : own
+            ft.accentHue = cover.accentHue
+            ft.wallpaperPath = cover.wallpaperPath.isEmpty
+                ? (members.first(where: { !$0.wallpaperPath.isEmpty })?.wallpaperPath ?? "")
+                : cover.wallpaperPath
+            out.append(ft)
+        }
+        return out
+    }
+
+    func items(in folder: String?) -> [TileConfig] { Self.items(in: folder, of: tiles, covers: settings.folderCovers) }
+
+    /// The wallpaper a folder uses (its cover tile's, else the first member that has one). "" = none.
+    func folderWallpaper(_ name: String) -> String {
+        Self.items(in: nil, of: tiles).first(where: { $0.kind == .folder && $0.target == name })?.wallpaperPath ?? ""
+    }
+
     func save() {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -362,6 +417,8 @@ func launchTile(_ t: TileConfig) {
         if let url = URL(string: s) { NSWorkspace.shared.open(url) }
     case .command:
         runShell(resolvePath(t.target), args)
+    case .folder:
+        break   // folders are opened by InputCoordinator, never launched
     }
 }
 
@@ -580,6 +637,8 @@ let gridOuterMarginFraction: CGFloat = ((1600.0 - 1338.0) / 2.0) / 1600.0
 final class InputCoordinator: ObservableObject {
     @Published var focusedIndex: Int = 0
     @Published var pressedIndex: Int? = nil
+    @Published var openFolder: String? = nil     // nil = top level
+    private var savedIndex = 0                    // where the cursor was before a folder was opened
 
     private let store = LauncherStore.shared
     private var keyMonitor: Any?
@@ -588,7 +647,8 @@ final class InputCoordinator: ObservableObject {
     private var lastDpadY: Double = 0
     private var launching = false
 
-    var count: Int { store.tiles.count }
+    var items: [TileConfig] { store.items(in: openFolder) }
+    var count: Int { items.count }
     var pageCount: Int { max(1, (count + pageSize - 1) / pageSize) }
     var currentPage: Int { focusedIndex / pageSize }
 
@@ -598,10 +658,12 @@ final class InputCoordinator: ObservableObject {
 
         // Keep focus valid if tiles are removed in settings
         store.$tiles
-            .sink { [weak self] tiles in
+            .sink { [weak self] _ in
                 DispatchQueue.main.async {
                     guard let self else { return }
-                    let maxIndex = max(0, tiles.count - 1)
+                    // A folder that lost all its tiles closes itself
+                    if self.openFolder != nil, self.items.isEmpty { self.openFolder = nil }
+                    let maxIndex = max(0, self.count - 1)
                     if self.focusedIndex > maxIndex { self.focusedIndex = maxIndex }
                 }
             }
@@ -661,11 +723,30 @@ final class InputCoordinator: ObservableObject {
         goToPage(currentPage + delta)
     }
 
+    func enterFolder(_ name: String) {
+        savedIndex = focusedIndex
+        SoundManager.shared.playSelect()
+        withAnimation(.easeInOut(duration: 0.28)) {
+            openFolder = name
+            focusedIndex = 0
+        }
+    }
+
+    func closeFolder() {
+        guard openFolder != nil else { return }
+        SoundManager.shared.playSelect()
+        withAnimation(.easeInOut(duration: 0.28)) {
+            openFolder = nil
+            focusedIndex = min(savedIndex, max(0, count - 1))
+        }
+    }
+
     func activate(_ index: Int? = nil) {
         let idx = index ?? focusedIndex
         guard idx >= 0 && idx < count, !launching else { return }
+        let tile = items[idx]
+        if tile.kind == .folder { enterFolder(tile.target); return }
         launching = true
-        let tile = store.tiles[idx]
         let quit = store.settings.quitOnLaunch
 
         withAnimation(.spring(response: 0.25, dampingFraction: 0.6)) { pressedIndex = idx }
@@ -703,6 +784,9 @@ final class InputCoordinator: ObservableObject {
             case 116: self.changePage(-1); return nil   // Page Up
             case 121: self.changePage(1); return nil    // Page Down
             case 36, 49: self.activate(); return nil
+            case 53, 51:                                // Esc / Delete: leave the folder
+                if self.openFolder != nil { self.closeFolder(); return nil }
+                return event
             default: return event
             }
         }
@@ -729,6 +813,14 @@ final class InputCoordinator: ObservableObject {
             DispatchQueue.main.async {
                 guard let self, self.launcherIsActive else { return }
                 self.activate()
+            }
+        }
+        // B goes back out of a folder
+        gamepad.buttonB.pressedChangedHandler = { [weak self] _, _, pressed in
+            guard pressed else { return }
+            DispatchQueue.main.async {
+                guard let self, self.launcherIsActive else { return }
+                self.closeFolder()
             }
         }
         // Shoulder buttons flip pages
@@ -773,21 +865,30 @@ final class InputCoordinator: ObservableObject {
 // MARK: - Wallpaper (RGB split + animated scanlines)
 
 struct ImageBackground: View {
-    private let nsImage: NSImage?
+    private let path: String
+    private let fade: Double
     private let dim: Double
     private let scanlines: Bool
     private let scanStrength: Double
     private let chromatic: Bool
 
     private let aberration: CGFloat
+    // Crossfade between per-tile wallpapers: `below` is fully visible, `path` fades in over it
+    @State private var below: String
+    @State private var lastTarget: String
+    @State private var topOpacity = 1.0
+    @State private var fadeToken = 0
     private let lineSpacing: CGFloat = 4
     private let scrollSpeed: CGFloat = 25
     private let bandSpeed: CGFloat = 140
     private let bandHeight: CGFloat = 160
 
-    init(path: String, dim: Double, scanlines: Bool, scanStrength: Double, chromatic: Bool, chromaticAmount: Double = 0.35) {
+    init(path: String, dim: Double, scanlines: Bool, scanStrength: Double, chromatic: Bool, chromaticAmount: Double = 0.35, fade: Double = 0) {
         self.aberration = CGFloat(chromaticAmount) * 4
-        self.nsImage = ImageCache.shared.image(path, maxPixel: 2880)
+        self.path = path
+        self.fade = fade
+        _below = State(initialValue: path)
+        _lastTarget = State(initialValue: path)
         self.dim = dim
         self.scanlines = scanlines
         self.scanStrength = scanStrength
@@ -799,24 +900,9 @@ struct ImageBackground: View {
             ZStack {
                 Color.black
 
-                if let img = nsImage {
-                    if chromatic {
-                        ZStack {
-                            channel(img, geo, Color(red: 1, green: 0, blue: 0)).offset(x: -aberration)
-                            channel(img, geo, Color(red: 0, green: 1, blue: 0))
-                            channel(img, geo, Color(red: 0, green: 0, blue: 1)).offset(x: aberration)
-                        }
-                        .compositingGroup()
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        .clipped()
-                        .drawingGroup()
-                    } else {
-                        Image(nsImage: img)
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                            .frame(width: geo.size.width, height: geo.size.height)
-                            .clipped()
-                    }
+                wallpaperLayer(below, geo)
+                if path != below {
+                    wallpaperLayer(path, geo).opacity(topOpacity)
                 }
 
                 Color.black.opacity(dim)
@@ -826,6 +912,50 @@ struct ImageBackground: View {
             .frame(width: geo.size.width, height: geo.size.height)
         }
         .ignoresSafeArea()
+        .onChange(of: path) { newPath in startFade(to: newPath) }
+    }
+
+    @ViewBuilder
+    private func wallpaperLayer(_ p: String, _ geo: GeometryProxy) -> some View {
+        if let img = ImageCache.shared.image(p, maxPixel: 2880) {
+            if chromatic {
+                ZStack {
+                    channel(img, geo, Color(red: 1, green: 0, blue: 0)).offset(x: -aberration)
+                    channel(img, geo, Color(red: 0, green: 1, blue: 0))
+                    channel(img, geo, Color(red: 0, green: 0, blue: 1)).offset(x: aberration)
+                }
+                .compositingGroup()
+                .frame(width: geo.size.width, height: geo.size.height)
+                .clipped()
+                .drawingGroup()
+            } else {
+                Image(nsImage: img)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .clipped()
+            }
+        }
+    }
+
+    private func startFade(to new: String) {
+        fadeToken += 1
+        let token = fadeToken
+        // If another fade was still running, the wallpaper that was fading in becomes the base
+        below = lastTarget
+        lastTarget = new
+        if fade < 0.05 || below == new {
+            below = new
+            topOpacity = 1
+            return
+        }
+        topOpacity = 0
+        DispatchQueue.main.async {
+            withAnimation(.easeInOut(duration: fade)) { topOpacity = 1 }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + fade + 0.05) {
+            if fadeToken == token { below = new }
+        }
     }
 
     private var scanlineLayer: some View {
@@ -1091,7 +1221,13 @@ struct AeroFrame: View {
     var strength: Double = 1.0     // 0.5 (pale) ... 2.5 (rich)
     var rainbow: Bool = false      // colors flow around the frame
     var speed: Double = 1.0
-    private let outer: CGFloat = 25
+    var thickness: Double = 7      // glass band width in points
+
+    private var band: CGFloat { CGFloat(thickness) }
+    private var outer: CGFloat { 18 + AeroFrame.outset(thickness) }
+
+    /// How far the frame sticks out past the tile edge (callers use this as negative padding)
+    static func outset(_ thickness: Double) -> CGFloat { CGFloat(thickness) * 0.7 + 3.5 }
 
     private func c(_ sat: Double, _ bri: Double, _ opacity: Double) -> Color {
         Color(hue: hue.truncatingRemainder(dividingBy: 1),
@@ -1101,40 +1237,54 @@ struct AeroFrame: View {
 
     private func content(angle: Double) -> some View {
         ZStack {
-            // 1. Outer dark hairline
+            // 1. Outer dark hairline (the glass edge)
             RoundedRectangle(cornerRadius: outer)
                 .strokeBorder(c(0.79, 0.38, 0.60), lineWidth: 1)
 
-            // 2. Glass body: mostly see-through, tinted, heavier at the bottom
+            // 2. See-through tinted body
             RoundedRectangle(cornerRadius: outer - 1)
-                .strokeBorder(glassFill(angle: angle), lineWidth: 5)
+                .strokeBorder(glassFill(angle: angle), lineWidth: band)
                 .padding(1)
 
-            // 3. Diagonal specular sheen
+            // 3. Convex glass section: deeper tint along the middle of the band...
+            RoundedRectangle(cornerRadius: outer - 1 - band * 0.25)
+                .strokeBorder(c(0.70, 0.80, 0.30), lineWidth: max(1, band * 0.5))
+                .padding(1 + band * 0.25)
+
+            // ...bright where the glass curves up at its outer edge and at its inner edge
+            RoundedRectangle(cornerRadius: outer - 1)
+                .strokeBorder(Color.white.opacity(0.30), lineWidth: max(0.8, band * 0.22))
+                .padding(1)
+            RoundedRectangle(cornerRadius: max(2, outer - 1 - band * 0.78))
+                .strokeBorder(Color.white.opacity(0.26), lineWidth: max(0.8, band * 0.22))
+                .padding(1 + band * 0.78)
+
+            // 4. Hard-edged diagonal glare: the sharp light/dark split is what makes Aero read as glass
             RoundedRectangle(cornerRadius: outer - 1)
                 .strokeBorder(
                     LinearGradient(
                         stops: [
-                            .init(color: Color.white.opacity(0.95), location: 0.00),
-                            .init(color: Color.white.opacity(0.45), location: 0.28),
-                            .init(color: Color.white.opacity(0.00), location: 0.50),
-                            .init(color: Color.white.opacity(0.00), location: 0.72),
-                            .init(color: Color.white.opacity(0.55), location: 1.00)
+                            .init(color: Color.white.opacity(0.80), location: 0.00),
+                            .init(color: Color.white.opacity(0.42), location: 0.34),
+                            .init(color: Color.white.opacity(0.10), location: 0.36),
+                            .init(color: Color.white.opacity(0.00), location: 0.55),
+                            .init(color: Color.white.opacity(0.00), location: 0.70),
+                            .init(color: Color.white.opacity(0.50), location: 1.00)
                         ],
                         startPoint: .topLeading, endPoint: .bottomTrailing
                     ),
-                    lineWidth: 5
+                    lineWidth: band
                 )
                 .padding(1)
 
-            // 4. Bright rim on the outer edge of the glass
+            // 5. Bright rim on the very outer edge
             RoundedRectangle(cornerRadius: outer - 1)
                 .strokeBorder(
                     LinearGradient(
                         stops: [
-                            .init(color: Color.white.opacity(0.95), location: 0.00),
+                            .init(color: Color.white.opacity(0.98), location: 0.00),
                             .init(color: Color.white.opacity(0.15), location: 0.45),
-                            .init(color: Color.white.opacity(0.35), location: 1.00)
+                            .init(color: Color.white.opacity(0.40), location: 1.00)
                         ],
                         startPoint: .top, endPoint: .bottom
                     ),
@@ -1142,15 +1292,13 @@ struct AeroFrame: View {
                 )
                 .padding(1)
 
-            // 5. Inner dark hairline
-            RoundedRectangle(cornerRadius: outer - 6)
+            // 6. Inner dark hairline and soft inner glow
+            RoundedRectangle(cornerRadius: max(2, outer - 1 - band))
                 .strokeBorder(c(0.80, 0.50, 0.65), lineWidth: 1)
-                .padding(6)
-
-            // 6. Soft white inner edge glow
-            RoundedRectangle(cornerRadius: outer - 7)
+                .padding(1 + band)
+            RoundedRectangle(cornerRadius: max(2, outer - 2 - band))
                 .strokeBorder(Color.white.opacity(0.30), lineWidth: 1.5)
-                .padding(7)
+                .padding(2 + band)
         }
         .drawingGroup()
         .allowsHitTesting(false)
@@ -1160,14 +1308,14 @@ struct AeroFrame: View {
     private func glassFill(angle: Double) -> AnyShapeStyle {
         if rainbow {
             let stops = (0...12).map { i in
-                Color(hue: Double(i) / 12.0, saturation: min(1, 0.55 * strength), brightness: 1.0).opacity(0.80)
+                Color(hue: Double(i) / 12.0, saturation: min(1, 0.55 * strength), brightness: 1.0).opacity(0.62)
             }
             return AnyShapeStyle(AngularGradient(
                 gradient: Gradient(colors: stops), center: .center, angle: .degrees(angle)
             ))
         }
         return AnyShapeStyle(LinearGradient(
-            colors: [c(0.25, 1.0, 0.50), c(0.60, 0.88, 0.28), c(0.74, 0.78, 0.42)],
+            colors: [c(0.25, 1.0, 0.40), c(0.55, 0.90, 0.20), c(0.72, 0.80, 0.34)],
             startPoint: .top, endPoint: .bottom
         ))
     }
@@ -1193,6 +1341,7 @@ struct BorderStyleConfig: Equatable {
     var strength: Double
     var rainbow: Bool
     var speed: Double
+    var thickness: Double = 7
 }
 
 // MARK: - Tile view
@@ -1221,9 +1370,21 @@ struct ChannelTileView: View, Equatable {
         )
         .overlay {
             if isFocused {
-                AeroFrame(hue: border.hue, strength: border.strength, rainbow: border.rainbow, speed: border.speed)
-                    .padding(-7)
+                AeroFrame(hue: border.hue, strength: border.strength, rainbow: border.rainbow,
+                          speed: border.speed, thickness: border.thickness)
+                    .padding(-AeroFrame.outset(border.thickness))
                     .transition(.opacity)
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if tile.kind == .folder {
+                Image(systemName: "folder.fill")
+                    .font(.system(size: max(12, tileSize.width * 0.07), weight: .bold))
+                    .foregroundColor(.white)
+                    .padding(max(6, tileSize.width * 0.03))
+                    .background(Circle().fill(Color.black.opacity(0.45)))
+                    .overlay(Circle().stroke(Color.white.opacity(0.7), lineWidth: 1))
+                    .padding(10)
             }
         }
         .overlay(
@@ -1509,14 +1670,27 @@ struct ContentView: View {
         case .tile:
             return TileTint.hue(for: tile)
         case .wallpaper:
-            return ColorSampler.average(path: resolvePath(s.wallpaperPath))?.h ?? s.borderHue
+            let own = (tile.kind == .folder && s.folderWallpaperOnlyInside) ? "" : tile.wallpaperPath
+            let w = own.isEmpty ? s.wallpaperPath : own
+            return ColorSampler.average(path: resolvePath(w))?.h ?? s.borderHue
         }
+    }
+
+    /// Which wallpaper (relative path, "" = the global one) goes with the selected tile.
+    private func wallpaperName(focused: TileConfig?) -> String {
+        var w = focused?.wallpaperPath ?? ""
+        // At the top level a folder tile keeps the normal wallpaper (if the option is on),
+        // so the wallpaper only changes once you actually open the folder
+        if focused?.kind == .folder && store.settings.folderWallpaperOnlyInside { w = "" }
+        // Inside a folder, tiles without their own wallpaper share the folder's
+        if w.isEmpty, let f = input.openFolder { w = store.folderWallpaper(f) }
+        return w
     }
 
     private func borderConfig(for tile: TileConfig) -> BorderStyleConfig {
         let s = store.settings
         return BorderStyleConfig(hue: borderHue(for: tile), strength: s.borderStrength,
-                                 rainbow: s.borderRainbow, speed: s.rainbowSpeed)
+                                 rainbow: s.borderRainbow, speed: s.rainbowSpeed, thickness: s.borderThickness)
     }
 
     /// One slot of the 4x3 grid: a real tile if there is one, otherwise a transparent placeholder.
@@ -1557,24 +1731,28 @@ struct ContentView: View {
 
     var body: some View {
         let s = store.settings
-        let tiles = store.tiles
+        let tiles = input.items
         let pageCount = max(1, (tiles.count + pageSize - 1) / pageSize)
         let page = min(input.currentPage, pageCount - 1)
         let focused: TileConfig? = tiles.indices.contains(input.focusedIndex) ? tiles[input.focusedIndex] : nil
         // Page arrows take the wallpaper's average colour
-        let arrowTint = ColorSampler.average(path: resolvePath(s.wallpaperPath))
+        let tileWallpaper = wallpaperName(focused: focused)
+        let useTileWallpaper = !tileWallpaper.isEmpty && FileManager.default.fileExists(atPath: resolvePath(tileWallpaper))
+        let wallpaper = resolvePath(useTileWallpaper ? tileWallpaper : s.wallpaperPath)
+        let arrowTint = ColorSampler.average(path: wallpaper)
             ?? ColorSampler.HSB(h: s.borderHue, s: 0.7, b: 0.7)
         let bubbleVisible = (settledPage == page)
 
         GeometryReader { _ in
             ZStack {
                 ImageBackground(
-                    path: resolvePath(s.wallpaperPath),
+                    path: wallpaper,
                     dim: s.wallpaperDim,
                     scanlines: s.scanlinesEnabled,
                     scanStrength: s.scanlineStrength,
                     chromatic: s.chromaticEnabled,
-                    chromaticAmount: s.chromaticAmount
+                    chromaticAmount: s.chromaticAmount,
+                    fade: s.wallpaperFadeSeconds
                 )
                 .ignoresSafeArea()
 
@@ -1614,6 +1792,9 @@ struct ContentView: View {
                     .animation(.easeInOut(duration: 0.34), value: page)
                     .frame(width: geo.size.width, height: geo.size.height, alignment: .leading)
                     .clipped()
+                    // Opening or closing a folder swaps the whole grid with a soft zoom/fade
+                    .id(input.openFolder ?? "")
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
                 }
 
                 if tiles.isEmpty {
@@ -1638,6 +1819,25 @@ struct ContentView: View {
             }
             .coordinateSpace(name: "root")
             .onPreferenceChange(TileFrameKey.self) { tileFrames = $0 }
+            // Back button + folder name while a folder is open
+            .overlay(alignment: .topLeading) {
+                if let folderName = input.openFolder {
+                    HStack(spacing: 8) {
+                        Image(systemName: "chevron.left").font(.system(size: 13, weight: .bold))
+                        Text(folderName).font(.system(size: 15, weight: .semibold, design: .rounded)).lineLimit(1)
+                    }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(Capsule().fill(Color.black.opacity(0.4)))
+                    .overlay(Capsule().stroke(Color.white.opacity(0.6), lineWidth: 1))
+                    .contentShape(Capsule())
+                    .onTapGesture { input.closeFolder() }
+                    .padding(.top, 14)
+                    .padding(.leading, 18)
+                    .transition(.opacity)
+                }
+            }
             // Page arrows (only when there is more than one page)
             .overlay {
                 if pageCount > 1 {
@@ -1998,6 +2198,12 @@ struct TileRow: View {
                 .font(.system(size: 12, weight: .medium))
                 .foregroundColor(Aero.ink)
                 .lineLimit(1)
+            if !tile.folderKey.isEmpty {
+                Text("📁 \(tile.folderKey)")
+                    .font(.system(size: 10))
+                    .foregroundColor(Aero.inkSoft)
+                    .lineLimit(1)
+            }
             Spacer()
             Image(systemName: tile.kind.icon)
                 .font(.system(size: 11))
@@ -2100,6 +2306,7 @@ struct TilesTab: View {
 
 struct TileEditor: View {
     @Binding var tile: TileConfig
+    @ObservedObject private var store = LauncherStore.shared
 
     private var argsText: Binding<String> {
         Binding(
@@ -2113,6 +2320,7 @@ struct TileEditor: View {
         case .app: return "Application"
         case .website: return "Web address"
         case .command: return "Executable"
+        case .folder: return "Folder"
         }
     }
 
@@ -2124,9 +2332,32 @@ struct TileEditor: View {
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 260)
                 }
+                SettingRow("Folder", subtitle: "Tiles with the same folder name share one tile. Empty = no folder") {
+                    TextField("e.g. Mario Kart", text: $tile.folder)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 260)
+                }
+                if !tile.folderKey.isEmpty {
+                    SettingRow("Use this tile's image as the folder cover") {
+                        Toggle("", isOn: $tile.folderCover).labelsHidden().toggleStyle(.switch)
+                    }
+                    SettingRow("Or pick a different cover for the folder",
+                               subtitle: (store.settings.folderCovers[tile.folderKey] ?? "").isEmpty
+                                   ? "None chosen: uses a tile's image"
+                                   : URL(fileURLWithPath: store.settings.folderCovers[tile.folderKey] ?? "").lastPathComponent) {
+                        HStack(spacing: 6) {
+                            Button("Choose…") {
+                                let key = tile.folderKey
+                                chooseFile(types: [.image]) { url in store.settings.folderCovers[key] = storablePath(url) }
+                            }
+                            Button("Clear") { store.settings.folderCovers[tile.folderKey] = nil }
+                        }
+                        .buttonStyle(AeroButtonStyle())
+                    }
+                }
                 SettingRow("Type") {
                     Picker("", selection: $tile.kind) {
-                        ForEach(TileKind.allCases) { k in Text(k.label).tag(k) }
+                        ForEach(TileKind.allCases.filter { $0 != .folder }) { k in Text(k.label).tag(k) }
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
@@ -2172,6 +2403,25 @@ struct TileEditor: View {
                     Spacer()
                     Button("Test launch") { launchTile(tile) }
                         .buttonStyle(AeroButtonStyle(prominent: true))
+                }
+            }
+
+            AeroCard("Tile wallpaper") {
+                SettingRow("Wallpaper while this tile is selected",
+                           subtitle: tile.wallpaperPath.isEmpty ? "Using the global wallpaper"
+                                                                 : URL(fileURLWithPath: tile.wallpaperPath).lastPathComponent) {
+                    HStack(spacing: 6) {
+                        Button("Choose…") {
+                            chooseFile(types: [.image]) { url in tile.wallpaperPath = storablePath(url) }
+                        }
+                        Button("Clear") { tile.wallpaperPath = "" }
+                    }
+                    .buttonStyle(AeroButtonStyle())
+                }
+                if !tile.folderKey.isEmpty {
+                    Text("Tip: give every tile in a folder the same wallpaper. The folder tile uses its cover tile's wallpaper.")
+                        .font(.system(size: 11))
+                        .foregroundColor(Aero.inkSoft)
                 }
             }
 
@@ -2224,6 +2474,7 @@ struct BorderPreview: View {
     var strength: Double = 1.0
     var rainbow: Bool = false
     var speed: Double = 1.0
+    var thickness: Double = 7
 
     var body: some View {
         RoundedRectangle(cornerRadius: 18)
@@ -2232,8 +2483,9 @@ struct BorderPreview: View {
                 startPoint: .top, endPoint: .bottom
             ))
             .frame(width: 120, height: 66)
-            .overlay(AeroFrame(hue: hue, strength: strength, rainbow: rainbow, speed: speed).padding(-7))
-            .padding(10)
+            .overlay(AeroFrame(hue: hue, strength: strength, rainbow: rainbow, speed: speed, thickness: thickness)
+                .padding(-AeroFrame.outset(thickness)))
+            .padding(16)
     }
 }
 
@@ -2279,6 +2531,17 @@ struct AppearanceTab: View {
                 AeroCard("Wallpaper") {
                     FileRow(title: "Wallpaper image", path: $store.settings.wallpaperPath,
                             defaultPath: "Gamecube/Gamecube-src/wallpaper.jpg", types: [.image])
+                    SettingRow("Wallpaper fade",
+                               subtitle: store.settings.wallpaperFadeSeconds < 0.05
+                                   ? "Off: wallpapers switch instantly"
+                                   : String(format: "%.1f seconds to fade between tile wallpapers", store.settings.wallpaperFadeSeconds)) {
+                        Slider(value: $store.settings.wallpaperFadeSeconds, in: 0...3, step: 0.1)
+                            .tint(Aero.accent).frame(width: 200)
+                    }
+                    SettingRow("Folder wallpaper only inside the folder",
+                               subtitle: "On: the folder tile keeps the normal wallpaper, and it changes when you open the folder") {
+                        Toggle("", isOn: $store.settings.folderWallpaperOnlyInside).labelsHidden().toggleStyle(.switch)
+                    }
                     SettingRow("Darken wallpaper", subtitle: "Keeps white text readable") {
                         Slider(value: $store.settings.wallpaperDim, in: 0...0.7)
                             .tint(Aero.accent).frame(width: 200)
@@ -2326,7 +2589,8 @@ struct AppearanceTab: View {
                         BorderPreview(hue: previewHue,
                                       strength: store.settings.borderStrength,
                                       rainbow: store.settings.borderRainbow,
-                                      speed: store.settings.rainbowSpeed)
+                                      speed: store.settings.rainbowSpeed,
+                                      thickness: store.settings.borderThickness)
                         VStack(alignment: .leading, spacing: 10) {
                             Picker("", selection: $store.settings.borderMode) {
                                 ForEach(BorderMode.allCases) { m in Text(m.label).tag(m) }
@@ -2341,6 +2605,10 @@ struct AppearanceTab: View {
                                 .disabled(store.settings.borderMode != .fixed)
                                 .opacity(store.settings.borderMode == .fixed ? 1 : 0.4)
                         }
+                    }
+                    SettingRow("Border thickness", subtitle: String(format: "%.1f pt of glass", store.settings.borderThickness)) {
+                        Slider(value: $store.settings.borderThickness, in: 3...14, step: 0.5)
+                            .tint(Aero.accent).frame(width: 200)
                     }
                     SettingRow("Border color strength", subtitle: "Higher = richer, more saturated glass") {
                         Slider(value: $store.settings.borderStrength, in: 0.5...2.5)
