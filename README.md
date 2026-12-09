@@ -26,11 +26,12 @@ It is made with swift and all the code required is open source and for anyone to
 5. You will see the following output once the build completes:
 
    ```text
-   Creating empty game list...
    Compiling (this takes about a minute)...
 
-   Done: /Users/sarvesh/Code/Personal Projects/Slowdive/Slowdive.app
-   Double-click it to start. Press Cmd+, inside Slowdive to add your games.
+   Installed: /Volumes/Slowdive.app
+
+   Delete the downloaded files in /Volumes/slowdive-main now? The app and Source folder are kept. [y/N]  
+   Double-click Slowdive to start. Press Cmd+, inside it to add your games.
    ```
 
 The application will be created in the same folder you extracted, along with a new folder named `Source` which stores all the wallpapers and sounds. You can edit your game tiles, wallpaper, sound settings, and other general settings via the gear icon or by pressing `⌘ + ,` on your keyboard. Thank you for checking this out!
